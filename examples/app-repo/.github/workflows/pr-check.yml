@@ -1,0 +1,9 @@
+name: PR Quality Gate
+on:
+  pull_request:
+    branches: [dev, main]
+
+jobs:
+  quality:
+    uses: Palmonas-Demifi/cicd_workflow/.github/workflows/reusable-pr-check.yml@main
+    secrets: inherit

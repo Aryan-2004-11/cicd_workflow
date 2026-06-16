@@ -1,0 +1,20 @@
+name: Org PR Gate
+
+# Standalone wrapper enforced org-wide via an Organization Ruleset
+# ("Require workflows to pass before merging"). Because a required workflow must
+# be standalone (not workflow_call-only), this thin file simply calls the
+# reusable PR gate. Point your ruleset at THIS file:
+#   Palmonas-Demifi/cicd_workflow/.github/workflows/org-pr-gate.yml@main
+#
+# Target the ruleset at Go repos only (by name pattern or a custom repository
+# property like `stack = go`) — a Go gate would fail on non-Go repos.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    uses: Palmonas-Demifi/cicd_workflow/.github/workflows/reusable-pr-check.yml@main
+    secrets: inherit

@@ -1,0 +1,77 @@
+name: Reusable CD (dev)
+on:
+  workflow_call:
+    inputs:
+      aws-region:
+        type: string
+        required: true
+      ecr-repository:
+        type: string
+        required: true
+    secrets:
+      AWS_ROLE_ARN:        # IAM role for OIDC (no static keys)
+        required: true
+      GITLEAKS_LICENSE:
+        required: false
+
+# Queue CD runs on the same branch; never cancel an in-flight build/push.
+concurrency:
+  group: cd-dev-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  id-token: write          # required for AWS OIDC
+  contents: read
+
+jobs:
+  # 1) Re-run the full PR gate + tests on the dev branch.
+  quality:
+    uses: ./.github/workflows/reusable-pr-check.yml
+    secrets: inherit
+
+  # 2) Only after the gate passes: build the image and push it to ECR.
+  build-and-push:
+    needs: quality
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Login to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, tag and push image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          RAW_REPO: ${{ inputs.ecr-repository }}
+          RAW_REGION: ${{ inputs.aws-region }}
+          RAW_SHA: ${{ github.sha }}
+        run: |
+          # Strip any stray whitespace/newlines from inputs (defensive).
+          clean() { printf '%s' "$1" | tr -d '[:space:]'; }
+          REPO="$(clean "$RAW_REPO")"
+          REGION="$(clean "$RAW_REGION")"
+          SHA="$(clean "$RAW_SHA")"
+
+          # Idempotency: if this commit's image is already in ECR, reuse it.
+          if aws ecr describe-images \
+               --region "$REGION" \
+               --repository-name "$REPO" \
+               --image-ids imageTag="$SHA" >/dev/null 2>&1; then
+            echo "Image already exists for $SHA — skipping build/push."
+            exit 0
+          fi
+
+          # Immutable per-commit tag + moving "dev" tag.
+          docker build \
+            -t "$REGISTRY/$REPO:$SHA" \
+            -t "$REGISTRY/$REPO:dev" .
+          docker push "$REGISTRY/$REPO:$SHA"
+          docker push "$REGISTRY/$REPO:dev"
+          echo "Pushed $REGISTRY/$REPO:$SHA and :dev"

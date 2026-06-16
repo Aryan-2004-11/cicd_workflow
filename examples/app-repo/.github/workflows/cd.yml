@@ -1,0 +1,26 @@
+name: CD
+on:
+  push:
+    branches: [dev, main]
+
+# Required so the reusable CD workflows can assume the AWS role via OIDC.
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  dev:
+    if: github.ref_name == 'dev'
+    uses: Palmonas-Demifi/cicd_workflow/.github/workflows/reusable-cd-dev.yml@main
+    with:
+      aws-region: ${{ vars.AWS_REGION }}
+      ecr-repository: ${{ vars.ECR_REPOSITORY }}
+    secrets: inherit
+
+  main:
+    if: github.ref_name == 'main'
+    uses: Palmonas-Demifi/cicd_workflow/.github/workflows/reusable-cd-main.yml@main
+    with:
+      aws-region: ${{ vars.AWS_REGION }}
+      ecr-repository: ${{ vars.ECR_REPOSITORY }}
+    secrets: inherit

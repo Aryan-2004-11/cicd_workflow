@@ -1,0 +1,145 @@
+name: Reusable PR Quality Gate
+on:
+  workflow_call:
+    secrets:
+      GITLEAKS_LICENSE:
+        required: false
+
+# Only contents:read is needed. We intentionally do NOT request
+# security-events:write — scanners report to the job log instead of the
+# Security tab, so caller repos need no special permissions and private repos
+# without GitHub Advanced Security work out of the box.
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "1.25"
+  GOLANGCI_LINT_VERSION: "v2.12.2"
+  COVERAGE_THRESHOLD: "80"
+
+jobs:
+  test:
+    name: Test & Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - run: go mod download
+      - run: go mod verify
+      - name: Check formatting (gofmt)
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::not gofmt-formatted:"; echo "$unformatted"; exit 1
+          fi
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go test -race ./...
+      - run: go test -coverprofile=coverage.out -covermode=atomic ./...
+      - name: Enforce coverage threshold (core packages)
+        run: |
+          grep -vE 'internal/repository/|/migrations/|cmd/server/' coverage.out > coverage.core.out
+          total=$(go tool cover -func=coverage.core.out | grep total: | awk '{print $3}' | tr -d '%')
+          echo "Core coverage: ${total}%"
+          awk -v t="$total" -v th="${COVERAGE_THRESHOLD}" 'BEGIN { if (t+0 < th+0) { printf("::error::core coverage %.1f%% < %s%%\n", t, th); exit 1 } }'
+
+  lint:
+    name: golangci-lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.25", cache: true }
+      - name: Install golangci-lint
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/HEAD/install.sh \
+            | sh -s -- -b "$(go env GOPATH)/bin" "${GOLANGCI_LINT_VERSION}"
+      - name: Run golangci-lint
+        run: "$(go env GOPATH)/bin/golangci-lint run --timeout=5m"
+
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.25", cache: true }
+      - run: go install golang.org/x/vuln/cmd/govulncheck@latest
+      - run: govulncheck ./...
+
+  gosec:
+    name: gosec
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run gosec (reports to log)
+        uses: securego/gosec@master
+        with:
+          # Text output to the job log; no SARIF upload, so no
+          # security-events permission is required. golangci-lint also runs
+          # gosec as a hard gate.
+          args: "-no-fail -fmt text ./..."
+
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Run gitleaks
+        continue-on-error: true
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+
+  trivy:
+    name: Trivy FS Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Trivy filesystem scan (table, report-only)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: "0"
+
+  docker-build:
+    name: Docker Build Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: app:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  structure:
+    name: Structure & Docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Required docs exist
+        run: |
+          missing=0
+          for f in README.md STRUCTURE.md DEPLOYMENT.md docs/API.md; do
+            [ -f "$f" ] || { echo "::error::missing $f"; missing=1; }
+          done
+          exit "$missing"
+      - name: Deployment assets exist
+        run: |
+          missing=0
+          for d in deployment/docker deployment/k8s deployment/nginx; do
+            [ -d "$d" ] || { echo "::error::missing $d"; missing=1; }
+          done
+          exit "$missing"

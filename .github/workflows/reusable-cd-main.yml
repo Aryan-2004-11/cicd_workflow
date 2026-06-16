@@ -1,0 +1,108 @@
+name: Reusable CD (main)
+on:
+  workflow_call:
+    inputs:
+      aws-region:
+        type: string
+        required: true
+      ecr-repository:
+        type: string
+        required: true
+      ec2-instance-id:
+        type: string
+        required: true
+    secrets:
+      AWS_ROLE_ARN:
+        required: true
+      APP_JWT_SECRET:
+        required: false
+
+# Queue promotes/deploys on main; never cancel an in-flight one.
+concurrency:
+  group: cd-main-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  promote-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Promote :dev image to :prod and :latest (no rebuild)
+        env:
+          RAW_REPO: ${{ inputs.ecr-repository }}
+        run: |
+          clean() { printf '%s' "$1" | tr -d '[:space:]'; }
+          REPO="$(clean "$RAW_REPO")"
+          MANIFEST=$(aws ecr batch-get-image --repository-name "$REPO" \
+            --image-ids imageTag=dev --query 'images[0].imageManifest' --output text)
+          for TAG in prod latest; do
+            # Re-tag; ignore "already exists" when the digest is unchanged.
+            aws ecr put-image --repository-name "$REPO" \
+              --image-tag "$TAG" --image-manifest "$MANIFEST" 2>/dev/null || true
+          done
+          echo "Promoted :dev -> :prod, :latest"
+
+      - name: Deploy :prod to EC2 via SSM
+        env:
+          RAW_REGION: ${{ inputs.aws-region }}
+          RAW_REPO: ${{ inputs.ecr-repository }}
+          RAW_INSTANCE: ${{ inputs.ec2-instance-id }}
+          APP_JWT_SECRET: ${{ secrets.APP_JWT_SECRET }}
+        run: |
+          clean() { printf '%s' "$1" | tr -d '[:space:]'; }
+          REGION="$(clean "$RAW_REGION")"
+          REPO="$(clean "$RAW_REPO")"
+          INSTANCE_ID="$(clean "$RAW_INSTANCE")"
+          ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+          REGISTRY="$ACCOUNT_ID.dkr.ecr.$REGION.amazonaws.com"
+          IMAGE="$REGISTRY/$REPO:prod"
+          JWT="${APP_JWT_SECRET:-please-change-me}"
+          # Get a short-lived ECR token on the RUNNER (it has the AWS CLI + creds)
+          # so the instance needs only Docker — no AWS CLI install required.
+          ECR_PW_B64="$(aws ecr get-login-password --region "$REGION" | base64 -w0)"
+          # Build remote deploy script. Workflow vars expand now; remote-only
+          # vars are escaped (\$) so they evaluate on the instance.
+          cat > deploy.sh <<EOF
+          #!/usr/bin/env bash
+          set -euo pipefail
+          TOK=\$(curl -sS -X PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 120")
+          PUBIP=\$(curl -sS -H "X-aws-ec2-metadata-token: \$TOK" http://169.254.169.254/latest/meta-data/public-ipv4 || echo localhost)
+          echo "$ECR_PW_B64" | base64 -d | docker login --username AWS --password-stdin $REGISTRY
+          docker network create appnet 2>/dev/null || true
+          if ! docker ps --format '{{.Names}}' | grep -qx db; then
+          docker run -d --name db --network appnet --restart unless-stopped -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=urlshortener -v pgdata:/var/lib/postgresql/data postgres:16-alpine
+          fi
+          for i in \$(seq 1 30); do docker exec db pg_isready -U postgres >/dev/null 2>&1 && break; sleep 2; done
+          docker pull $IMAGE
+          docker rm -f app 2>/dev/null || true
+          docker run -d --name app --network appnet --restart unless-stopped -p 80:8080 -e APP_PORT=8080 -e BASE_URL="http://\$PUBIP" -e DATABASE_URL="postgres://postgres:postgres@db:5432/urlshortener?sslmode=disable" -e JWT_SECRET="$JWT" -e JWT_EXPIRY_HOURS=24 -e SHORT_CODE_LENGTH=7 $IMAGE
+          sleep 3
+          docker ps
+          EOF
+          B64="$(base64 -w0 deploy.sh)"
+          CMD_ID="$(aws ssm send-command --instance-ids "$INSTANCE_ID" \
+            --document-name AWS-RunShellScript --comment "deploy $REPO:prod" \
+            --parameters "commands=[\"echo $B64 | base64 -d > /tmp/d.sh\",\"sudo bash /tmp/d.sh\"]" \
+            --query 'Command.CommandId' --output text)"
+          echo "SSM CommandId: $CMD_ID"
+          sleep 5
+          aws ssm wait command-executed --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" || true
+          STATUS="$(aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" --query Status --output text)"
+          echo "----- remote stdout -----"
+          aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" --query StandardOutputContent --output text || true
+          echo "----- remote stderr -----"
+          aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" --query StandardErrorContent --output text || true
+          echo "Deploy status: $STATUS"
+          [ "$STATUS" = "Success" ] || { echo "::error::EC2 deploy failed"; exit 1; }
