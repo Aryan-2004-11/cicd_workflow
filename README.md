@@ -1,4 +1,4 @@
-# cicd_workflow — Centralized CI/CD for Palmonas-Demifi
+# cicd_workflow — Centralized CI/CD
 
 All GitHub Actions logic for the org lives here **once**, as reusable
 (`workflow_call`) workflows. Every app repo calls them with a tiny stub instead
